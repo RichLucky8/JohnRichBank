@@ -1,0 +1,371 @@
+HTML
+### Directory Structure
+
+/neobank-platform
+├── /database
+│   └── schema.sql                  # PostgreSQL Double-Entry Ledger Schema
+├── /backend                        # NestJS Microservices
+│   ├── /src
+│   │   ├── /common
+│   │   │   └── /interceptors
+│   │   │       └── idempotency.interceptor.ts
+│   │   ├── /ledger
+│   │   │   ├── /entities
+│   │   │   │   ├── account.entity.ts
+│   │   │   │   ├── journal-entry.entity.ts
+│   │   │   │   └── posting.entity.ts
+│   │   │   └── ledger.service.ts   # Core transaction logic with Locking
+│   │   ├── /fx
+│   │   │   └── fx.service.ts       # Foreign Exchange Engine
+│   │   └── app.module.ts
+│   ├── package.json
+│   └── tsconfig.json
+└── /frontend                       # React + Redux + WebSockets
+    ├── /src
+    │   ├── /hooks
+    │   │   └── useSocket.ts
+    │   ├── /store
+    │   │   └── accountSlice.ts
+    │   └── Dashboard.tsx
+    └── package.json
+
+### 1. Database Schema (PostgreSQL)
+
+This schema implements the strict double-entry ledger rules mandated by the research.[1, 2]
+
+```sql
+-- database/schema.sql
+
+-- 1. Currencies: ISO 4217
+CREATE TABLE currencies (
+    code CHAR(3) PRIMARY KEY,
+    name VARCHAR(100) NOT NULL,
+    precision INT DEFAULT 2 -- e.g., 2 for USD cents
+);
+
+-- 2. Accounts: The entities holding value
+CREATE TABLE accounts (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    owner_id UUID NOT NULL, -- User ID or System ID
+    currency_code CHAR(3) REFERENCES currencies(code),
+    type VARCHAR(50) CHECK (type IN ('ASSET', 'LIABILITY', 'EQUITY', 'REVENUE', 'EXPENSE')),
+    balance BIGINT DEFAULT 0, -- Denormalized balance for quick reads
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    UNIQUE(owner_id, currency_code)
+);
+
+-- 3. Journal Entries: Atomic units of work
+CREATE TABLE journal_entries (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    transaction_reference VARCHAR(255) UNIQUE NOT NULL, -- Idempotency Key
+    description TEXT,
+    posted_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    status VARCHAR(20) DEFAULT 'POSTED'
+);
+
+-- 4. Postings: Individual legs of a transaction
+-- Sum of amounts in a single journal_entry_id MUST be 0
+CREATE TABLE postings (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    journal_entry_id UUID REFERENCES journal_entries(id),
+    account_id UUID REFERENCES accounts(id),
+    amount BIGINT NOT NULL, -- Positive (Credit) or Negative (Debit)
+    direction VARCHAR(10) CHECK (direction IN ('DEBIT', 'CREDIT'))
+);
+
+CREATE INDEX idx_postings_account ON postings(account_id);
+```
+
+### 2. Backend Implementation (NestJS)
+
+#### Idempotency Interceptor
+Ensures network retries do not cause double-spending.[3, 4]
+
+```typescript
+// backend/src/common/interceptors/idempotency.interceptor.ts
+import { Injectable, NestInterceptor, ExecutionContext, CallHandler, BadRequestException, Inject } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { Cache } from 'cache-manager';
+import { Observable, of } from 'rxjs';
+import { tap } from 'rxjs/operators';
+
+@Injectable()
+export class IdempotencyInterceptor implements NestInterceptor {
+  constructor(@Inject(CACHE_MANAGER) private cacheManager: Cache) {}
+
+  async intercept(context: ExecutionContext, next: CallHandler): Promise<Observable<any>> {
+    const request = context.switchToHttp().getRequest();
+    const idempotencyKey = request.headers['idempotency-key'];
+
+    if (.includes(request.method) &&!idempotencyKey) {
+      throw new BadRequestException('Idempotency-Key header is mandatory');
+    }
+
+    if (!idempotencyKey) return next.handle();
+
+    // Check Redis for existing response
+    const cachedResponse = await this.cacheManager.get(idempotencyKey);
+    if (cachedResponse) {
+      return of(cachedResponse);
+    }
+
+    // Process and cache the result
+    return next.handle().pipe(
+      tap(async (response) => {
+        await this.cacheManager.set(idempotencyKey, response, 86400 * 1000); // 24h TTL
+      }),
+    );
+  }
+}
+```
+
+#### Ledger Service (Transaction Processing)
+Handles double-entry logic and pessimistic locking.[5, 6]
+
+```typescript
+// backend/src/ledger/ledger.service.ts
+import { Injectable, BadRequestException, InternalServerErrorException } from '@nestjs/common';
+import { DataSource } from 'typeorm';
+import { Account } from './entities/account.entity';
+import { JournalEntry } from './entities/journal-entry.entity';
+import { Posting } from './entities/posting.entity';
+
+@Injectable()
+export class LedgerService {
+  constructor(private dataSource: DataSource) {}
+
+  async transferFunds(params: {
+    fromAccountId: string;
+    toAccountId: string;
+    amount: number; // In minor units (cents)
+    reference: string;
+    description: string;
+  }) {
+    const queryRunner = this.dataSource.createQueryRunner();
+    await queryRunner.connect();
+    await queryRunner.startTransaction();
+
+    try {
+      // 1. Deadlock Prevention: Sort IDs lexicographically
+      const lockOrder = [params.fromAccountId, params.toAccountId].sort();
+
+      // 2. Pessimistic Locking: 'FOR UPDATE'
+      const accounts =;
+      for (const id of lockOrder) {
+        const account = await queryRunner.manager.findOne(Account, {
+          where: { id },
+          lock: { mode: 'pessimistic_write' }
+        });
+        if (!account) throw new BadRequestException(`Account ${id} not found`);
+        accounts.push(account);
+      }
+
+      const sourceFn = accounts.find(a => a.id === params.fromAccountId);
+      const destFn = accounts.find(a => a.id === params.toAccountId);
+
+      // 3. Application-Level Validation (Strict Liability Check)
+      if (sourceFn.type === 'LIABILITY' && sourceFn.balance < params.amount) {
+        throw new BadRequestException('Insufficient funds');
+      }
+
+      // 4. Create Journal Entry
+      const entry = new JournalEntry();
+      entry.transactionReference = params.reference;
+      entry.description = params.description;
+      await queryRunner.manager.save(entry);
+
+      // 5. Create Postings (Double Entry)
+      // Debit Source (Decrease Liability)
+      const debit = new Posting();
+      debit.account = sourceFn;
+      debit.journalEntry = entry;
+      debit.amount = -params.amount;
+      debit.direction = 'DEBIT';
+
+      // Credit Destination (Increase Liability)
+      const credit = new Posting();
+      credit.account = destFn;
+      credit.journalEntry = entry;
+      credit.amount = params.amount;
+      credit.direction = 'CREDIT';
+
+      await queryRunner.manager.save([debit, credit]);
+
+      // 6. Update Balances
+      sourceFn.balance -= params.amount;
+      destFn.balance += params.amount;
+      await queryRunner.manager.save([sourceFn, destFn]);
+
+      await queryRunner.commitTransaction();
+      return { status: 'SUCCESS', entryId: entry.id };
+
+    } catch (err) {
+      await queryRunner.rollbackTransaction();
+      throw new InternalServerErrorException(err.message);
+    } finally {
+      await queryRunner.release();
+    }
+  }
+}
+```
+
+#### FX Service (Currency Exchange)
+Handles caching and spread application.[3]
+
+```typescript
+// backend/src/fx/fx.service.ts
+import { Injectable, Inject } from '@nestjs/common';
+import { CACHE_MANAGER } from '@nestjs/cache-manager';
+import { Cache } from 'cache-manager';
+import axios from 'axios';
+
+@Injectable()
+export class FxService {
+  constructor(@Inject(CACHE_MANAGER) private cacheManager: Cache) {}
+
+  async getRate(base: string, target: string): Promise<number> {
+    const key = `FX:${base}:${target}`;
+    
+    // 1. Check short-term cache (e.g., 60s)
+    const cached = await this.cacheManager.get<number>(key);
+    if (cached) return cached;
+
+    // 2. Fetch from External Provider (Mocked)
+    // Real implementation would call Bloomberg/Reuters/Fixer
+    const rate = await this.fetchLiveRate(base, target);
+    
+    // 3. Apply Spread (Revenue Generation)
+    const spread = 0.005; // 0.5%
+    const finalRate = rate * (1 - spread);
+
+    await this.cacheManager.set(key, finalRate, 60000);
+    return finalRate;
+  }
+
+  private async fetchLiveRate(base: string, target: string): Promise<number> {
+    // Mock response
+    return 1.25; 
+  }
+}
+```
+
+### 3. Frontend Implementation (React)
+
+#### WebSocket Hook
+Manages real-time balance updates.[7, 8]
+
+```typescript
+// frontend/src/hooks/useSocket.ts
+import { useEffect, useRef } from 'react';
+import { io, Socket } from 'socket.io-client';
+import { useDispatch } from 'react-redux';
+import { updateBalance } from '../store/accountSlice';
+
+const SOCKET_URL = process.env.REACT_APP_API_URL |
+
+| 'ws://localhost:3000';
+
+export const useSocket = (token: string) => {
+  const socketRef = useRef<Socket | null>(null);
+  const dispatch = useDispatch();
+
+  useEffect(() => {
+    if (!token) return;
+
+    socketRef.current = io(SOCKET_URL, {
+      auth: { token },
+      transports: ['websocket'], // Force WebSocket to avoid polling latency
+    });
+
+    // Listen for real-time ledger events
+    socketRef.current.on('BALANCE_UPDATE', (payload) => {
+      // Payload: { accountId: 'uuid', newBalance: 15000 }
+      dispatch(updateBalance(payload));
+    });
+
+    return () => {
+      socketRef.current?.disconnect();
+    };
+  }, [token, dispatch]);
+
+  return socketRef.current;
+};
+```
+
+#### Dashboard Component
+Displays multi-currency accounts and handles transfers.
+
+```tsx
+// frontend/src/Dashboard.tsx
+import React, { useState } from 'react';
+import { useSelector } from 'react-redux';
+import { useSocket } from './hooks/useSocket';
+import { v4 as uuidv4 } from 'uuid';
+
+export const Dashboard = () => {
+  const user = useSelector((state: any) => state.auth.user);
+  const accounts = useSelector((state: any) => state.accounts.items);
+  const [amount, setAmount] = useState('');
+  
+  // Initialize Real-time connection
+  useSocket(user.token);
+
+  const handleTransfer = async () => {
+    const idempotencyKey = uuidv4(); // Generate unique key for safety
+    
+    try {
+      await fetch('/api/transfer', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${user.token}`,
+          'Idempotency-Key': idempotencyKey, // Critical for network safety
+        },
+        body: JSON.stringify({
+          toAccountId: 'target-uuid',
+          amount: parseFloat(amount) * 100, // Convert to cents
+          currency: 'USD'
+        })
+      });
+    } catch (err) {
+      console.error("Transfer failed", err);
+    }
+  };
+
+  return (
+    <div className="p-6 bg-gray-50 min-h-screen">
+      <h1 className="text-2xl font-bold mb-4">Welcome, {user.name}</h1>
+      
+      {/* Accounts Grid */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8">
+        {accounts.map((acc: any) => (
+          <div key={acc.id} className="bg-white p-4 rounded-lg shadow">
+            <div className="text-gray-500 text-sm">{acc.currency}</div>
+            <div className="text-3xl font-bold">
+              {(acc.balance / 100).toFixed(2)}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      {/* Quick Action */}
+      <div className="bg-white p-4 rounded-lg shadow max-w-md">
+        <h3 className="font-bold mb-2">Send Money</h3>
+        <input 
+          type="number" 
+          value={amount}
+          onChange={(e) => setAmount(e.target.value)}
+          className="border p-2 rounded w-full mb-2"
+          placeholder="Amount"
+        />
+        <button 
+          onClick={handleTransfer}
+          className="bg-blue-600 text-white px-4 py-2 rounded w-full"
+        >
+          Transfer
+        </button>
+      </div>
+    </div>
+  );
+};
+```
